@@ -1,0 +1,51 @@
+# Environment & secrets
+.env
+*.env
+!.env.example
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+
+# Data (large Kaggle files and generated datasets)
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+
+# ML model artifacts
+ML/models/*
+!ML/models/.gitkeep
+*.pkl
+*.joblib
+
+# Local ChromaDB data
+VectorDB/chroma_data/*
+!VectorDB/chroma_data/.gitkeep
+
+# Neo4j local database files
+neo4j/data/
+neo4j/logs/
+*.db
+
+# Source documents (large PDFs); keep folder only
+VectorDB/documents/*
+!VectorDB/documents/.gitkeep
+
+# Test logs (keep folder, ignore generated logs unless submitted)
+test_logs/*
+!test_logs/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

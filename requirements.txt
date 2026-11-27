@@ -1,0 +1,22 @@
+# Data & ML
+pandas
+numpy
+scikit-learn
+joblib
+jupyter
+
+# Vector database
+chromadb
+sentence-transformers
+
+# Graph database
+neo4j
+
+# Agent
+langgraph
+langchain
+langchain-core
+python-dotenv
+
+# Testing
+pytest
