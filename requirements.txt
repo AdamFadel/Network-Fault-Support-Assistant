@@ -8,6 +8,7 @@ jupyter
 # Vector database
 chromadb
 sentence-transformers
+pypdf
 
 # Graph database
 neo4j
