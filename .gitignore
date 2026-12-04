@@ -37,8 +37,13 @@ neo4j/logs/
 *.db
 
 # Source documents (large PDFs); keep folder only
-VectorDB/documents/*
-!VectorDB/documents/.gitkeep
+VectorDB/documents/raw/*
+!VectorDB/documents/raw/.gitkeep
+
+VectorDB/documents/cleaned/*
+!VectorDB/documents/cleaned/.gitkeep
+
+!VectorDB/documents/sources.csv
 
 # Test logs (keep folder, ignore generated logs unless submitted)
 test_logs/*
