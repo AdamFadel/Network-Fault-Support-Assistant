@@ -139,11 +139,20 @@ def reset_collection():
         embedding_function=embedding_function
     )
 
-print("\nDatabase verification:")
+if __name__ == "__main__":
+    print("\nStarting ChromaDB population...")
 
-print("Total chunks:", collection.count())
+    documents = load_documents()
+    print(f"Loaded documents: {len(documents)}")
 
-sample = collection.peek(limit=2)
+    if not documents:
+        print("ERROR: No cleaned TXT documents found.")
+    else:
+        populate_collection()
 
-print("Sample IDs:", sample["ids"])
-print("Sample metadata:", sample["metadatas"])
+    print("\nDatabase verification:")
+    print("Total chunks:", collection.count())
+
+    sample = collection.peek(limit=2)
+    print("Sample IDs:", sample["ids"])
+    print("Sample metadata:", sample["metadatas"])

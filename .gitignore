@@ -54,3 +54,5 @@ test_logs/*
 Thumbs.db
 .vscode/
 .idea/
+
+__init__.py
