@@ -1,0 +1,26 @@
+test_cautious_relationship_names (tests.test_graph_db.KnowledgeFileTests.test_cautious_relationship_names) ... ok
+test_every_node_and_relationship_validates (tests.test_graph_db.KnowledgeFileTests.test_every_node_and_relationship_validates) ... ok
+test_every_node_is_connected (tests.test_graph_db.KnowledgeFileTests.test_every_node_is_connected) ... ok
+test_every_relationship_has_evidence_and_source (tests.test_graph_db.KnowledgeFileTests.test_every_relationship_has_evidence_and_source) ... ok
+test_no_duplicate_ids (tests.test_graph_db.KnowledgeFileTests.test_no_duplicate_ids) ... ok
+test_relationship_endpoints_exist (tests.test_graph_db.KnowledgeFileTests.test_relationship_endpoints_exist) ... ok
+test_packet_loss_question (tests.test_graph_db.LiveNeo4jTests.test_packet_loss_question) ... ok
+test_unknown_topic_is_empty_not_error (tests.test_graph_db.LiveNeo4jTests.test_unknown_topic_is_empty_not_error) ... ok
+test_ambiguous_when_top_scores_tie (tests.test_graph_db.QueryFunctionTests.test_ambiguous_when_top_scores_tie) ... ok
+test_database_failure_propagates (tests.test_graph_db.QueryFunctionTests.test_database_failure_propagates) ... ok
+test_given_driver_is_not_closed (tests.test_graph_db.QueryFunctionTests.test_given_driver_is_not_closed) ... ok
+test_invalid_limit (tests.test_graph_db.QueryFunctionTests.test_invalid_limit) ... ok
+test_invalid_questions (tests.test_graph_db.QueryFunctionTests.test_invalid_questions) ... ok
+test_no_match_returns_empty_lists (tests.test_graph_db.QueryFunctionTests.test_no_match_returns_empty_lists) ... ok
+test_no_terms_returns_empty_shape_without_db (tests.test_graph_db.QueryFunctionTests.test_no_terms_returns_empty_shape_without_db) ... ok
+test_realistic_result_shape (tests.test_graph_db.QueryFunctionTests.test_realistic_result_shape) ... ok
+test_user_text_is_a_parameter_not_cypher (tests.test_graph_db.QueryFunctionTests.test_user_text_is_a_parameter_not_cypher) ... ok
+test_no_duplicates_and_short_words (tests.test_graph_db.SearchTermTests.test_no_duplicates_and_short_words) ... ok
+test_only_stop_words (tests.test_graph_db.SearchTermTests.test_only_stop_words) ... ok
+test_plurals (tests.test_graph_db.SearchTermTests.test_plurals) ... ok
+test_stop_words_removed (tests.test_graph_db.SearchTermTests.test_stop_words_removed) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.829s
+
+OK

@@ -1,0 +1,327 @@
+{
+  "nodes": [
+    {
+      "label": "Source",
+      "properties": {
+        "source_id": "techtarget-packet-loss",
+        "title": "What is packet loss in networking?",
+        "url": "https://www.techtarget.com/news/What-is-packet-loss-in-networking/862256/",
+        "publisher": "TechTarget",
+        "topic": "packet loss",
+        "date_collected": "2026-12-04"
+      }
+    },
+    {
+      "label": "Source",
+      "properties": {
+        "source_id": "cloudflare-latency",
+        "title": "What is latency? | How to fix latency",
+        "url": "https://www.cloudflare.com/learning/performance/glossary/what-is-latency/",
+        "publisher": "Cloudflare",
+        "topic": "latency",
+        "date_collected": "2026-12-04"
+      }
+    },
+    {
+      "label": "Device",
+      "properties": {
+        "device_id": "router",
+        "name": "Router",
+        "device_type": "network device",
+        "description": "Connects IP networks and forwards packets between them."
+      }
+    },
+    {
+      "label": "Device",
+      "properties": {
+        "device_id": "modem",
+        "name": "Modem",
+        "device_type": "network device",
+        "description": "Connects a local network to an Internet service provider."
+      }
+    },
+    {
+      "label": "Device",
+      "properties": {
+        "device_id": "firewall",
+        "name": "Firewall",
+        "device_type": "network device",
+        "description": "Network hardware that can be part of a packet path."
+      }
+    },
+    {
+      "label": "Event",
+      "properties": {
+        "event_id": "packet-delivery-failure",
+        "name": "Packet delivery failure",
+        "description": "One or more transmitted packets fail to reach their destination."
+      }
+    },
+    {
+      "label": "Event",
+      "properties": {
+        "event_id": "slow-network-response",
+        "name": "Slow network response",
+        "description": "Data takes longer than expected to travel between endpoints."
+      }
+    },
+    {
+      "label": "Fault",
+      "properties": {
+        "fault_id": "packet-loss",
+        "name": "Packet loss",
+        "description": "A network condition where transmitted packets do not arrive at the destination."
+      }
+    },
+    {
+      "label": "Fault",
+      "properties": {
+        "fault_id": "high-latency",
+        "name": "High latency",
+        "description": "A long delay while data travels from one point on a network to another."
+      }
+    },
+    {
+      "label": "Cause",
+      "properties": {
+        "cause_id": "network-congestion",
+        "name": "Network congestion",
+        "description": "Traffic load exceeds available network capacity."
+      }
+    },
+    {
+      "label": "Cause",
+      "properties": {
+        "cause_id": "faulty-network-hardware",
+        "name": "Faulty or outdated network hardware",
+        "description": "A hardware problem in network equipment can disrupt packet transmission."
+      }
+    },
+    {
+      "label": "Cause",
+      "properties": {
+        "cause_id": "weak-signal-or-interference",
+        "name": "Weak signal or interference",
+        "description": "Insufficient signal strength or interference can contribute to packet loss."
+      }
+    },
+    {
+      "label": "Cause",
+      "properties": {
+        "cause_id": "network-software-bug",
+        "name": "Network software bug",
+        "description": "Malfunctioning network software can lead to unexpected packet loss."
+      }
+    },
+    {
+      "label": "Cause",
+      "properties": {
+        "cause_id": "network-distance",
+        "name": "Distance between client and server",
+        "description": "Greater distance between endpoints can increase network latency."
+      }
+    },
+    {
+      "label": "Cause",
+      "properties": {
+        "cause_id": "network-equipment-delay",
+        "name": "Delay in network equipment",
+        "description": "Processing and other delays in equipment along a network path can add latency."
+      }
+    },
+    {
+      "label": "Procedure",
+      "properties": {
+        "procedure_id": "measure-packet-loss-with-ping",
+        "title": "Measure packet loss with repeated ping requests",
+        "instructions": "Send multiple ping requests to a destination and compare replies with requests sent. This is a diagnostic check, not a repair."
+      }
+    },
+    {
+      "label": "Procedure",
+      "properties": {
+        "procedure_id": "update-or-replace-network-hardware",
+        "title": "Update or replace outdated network hardware",
+        "instructions": "If inspection identifies outdated or faulty hardware, update its software or replace the affected equipment."
+      }
+    },
+    {
+      "label": "Procedure",
+      "properties": {
+        "procedure_id": "use-wired-connection",
+        "title": "Compare with a wired connection",
+        "instructions": "When feasible, compare performance over Ethernet to check whether a wireless link is contributing to packet loss or inconsistent speed."
+      }
+    },
+    {
+      "label": "Procedure",
+      "properties": {
+        "procedure_id": "serve-content-near-users",
+        "title": "Serve content from a location closer to users",
+        "instructions": "For website operators, a CDN can cache content at distributed locations closer to end users and reduce the distance data must travel."
+      }
+    }
+  ],
+  "relationships": [
+    {
+      "start_label": "Event",
+      "start_id": "packet-delivery-failure",
+      "type": "MAY_INDICATE",
+      "end_label": "Fault",
+      "end_id": "packet-loss",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source defines packet loss as transmitted packets failing to reach their destination.",
+      "qualification": "Definition-level mapping; not a diagnosis of a specific network."
+    },
+    {
+      "start_label": "Event",
+      "start_id": "slow-network-response",
+      "type": "MAY_INDICATE",
+      "end_label": "Fault",
+      "end_id": "high-latency",
+      "source_id": "cloudflare-latency",
+      "evidence": "The source defines latency as packet travel time between points and links high latency to poor performance.",
+      "qualification": "Possible interpretation of a symptom; confirm with measurement."
+    },
+    {
+      "start_label": "Device",
+      "start_id": "router",
+      "type": "MAY_CONTRIBUTE_TO",
+      "end_label": "Fault",
+      "end_id": "packet-loss",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source lists faulty or outdated routers among hardware associated with packet loss.",
+      "qualification": "Possible contribution when the device is faulty; a router is not presumed defective."
+    },
+    {
+      "start_label": "Device",
+      "start_id": "modem",
+      "type": "MAY_CONTRIBUTE_TO",
+      "end_label": "Fault",
+      "end_id": "packet-loss",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source lists faulty or outdated modems among hardware associated with packet loss.",
+      "qualification": "Possible contribution when the device is faulty; a modem is not presumed defective."
+    },
+    {
+      "start_label": "Device",
+      "start_id": "firewall",
+      "type": "MAY_CONTRIBUTE_TO",
+      "end_label": "Fault",
+      "end_id": "packet-loss",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source lists faulty or outdated firewalls among hardware associated with packet loss.",
+      "qualification": "Possible contribution when the device is faulty; a firewall is not presumed defective."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "POSSIBLE_CAUSE",
+      "end_label": "Cause",
+      "end_id": "network-congestion",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source identifies network congestion as a common cause of packet loss.",
+      "qualification": "Possible cause; check actual network conditions."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "POSSIBLE_CAUSE",
+      "end_label": "Cause",
+      "end_id": "faulty-network-hardware",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source associates faulty or outdated network hardware with packet loss.",
+      "qualification": "Possible cause; inspect the affected equipment before concluding."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "POSSIBLE_CAUSE",
+      "end_label": "Cause",
+      "end_id": "weak-signal-or-interference",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source identifies inadequate signal strength and interference as possible causes.",
+      "qualification": "Possible cause, especially for affected wireless links."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "POSSIBLE_CAUSE",
+      "end_label": "Cause",
+      "end_id": "network-software-bug",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source identifies software bugs as a possible cause of packet loss.",
+      "qualification": "Possible cause; verify through troubleshooting."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "high-latency",
+      "type": "POSSIBLE_CAUSE",
+      "end_label": "Cause",
+      "end_id": "network-distance",
+      "source_id": "cloudflare-latency",
+      "evidence": "The source identifies distance between client and server as a principal cause of latency.",
+      "qualification": "General network factor; its impact depends on the actual route and endpoints."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "high-latency",
+      "type": "POSSIBLE_CAUSE",
+      "end_label": "Cause",
+      "end_id": "network-equipment-delay",
+      "source_id": "cloudflare-latency",
+      "evidence": "The source describes equipment along the network path as one contributor to delay.",
+      "qualification": "Possible contributor; inspect the actual path before diagnosis."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "MAY_BE_DIAGNOSED_BY",
+      "end_label": "Procedure",
+      "end_id": "measure-packet-loss-with-ping",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source recommends sending repeated ping requests and checking for missing replies to estimate packet loss.",
+      "qualification": "Diagnostic procedure; it does not repair the underlying cause."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "MAY_BE_ADDRESSED_BY",
+      "end_label": "Procedure",
+      "end_id": "update-or-replace-network-hardware",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source recommends updating or replacing hardware when outdated or faulty hardware is involved.",
+      "qualification": "Only apply after confirming a hardware issue."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "packet-loss",
+      "type": "MAY_BE_ADDRESSED_BY",
+      "end_label": "Procedure",
+      "end_id": "use-wired-connection",
+      "source_id": "techtarget-packet-loss",
+      "evidence": "The source says a wired connection is less likely than wireless to lose packets in transmission.",
+      "qualification": "A comparison step or workaround; it may not address the root cause."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "high-latency",
+      "type": "MAY_BE_ADDRESSED_BY",
+      "end_label": "Procedure",
+      "end_id": "serve-content-near-users",
+      "source_id": "cloudflare-latency",
+      "evidence": "The source explains that a CDN can serve cached content nearer to end users and reduce travel distance.",
+      "qualification": "Applicable to website operators and cacheable content."
+    },
+    {
+      "start_label": "Fault",
+      "start_id": "high-latency",
+      "type": "MAY_BE_ADDRESSED_BY",
+      "end_label": "Procedure",
+      "end_id": "update-or-replace-network-hardware",
+      "source_id": "cloudflare-latency",
+      "evidence": "The source recommends keeping Internet equipment up to date and replacing it when necessary.",
+      "qualification": "Apply when equipment is identified as a source of delay."
+    }
+  ]
+}
