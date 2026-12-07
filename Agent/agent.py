@@ -11,6 +11,29 @@ from Agent.workflow import MAX_ITERATIONS, build_workflow
 logger = logging.getLogger(__name__)
 
 
+def _failed_state(question: Any, message: str, stage: str, exc: Exception) -> dict[str, Any]:
+    """A complete, well-formed state describing a run that could not happen."""
+    return {
+        "question": question if isinstance(question, str) else "",
+        "user_features": None,
+        "selected_tool": "finish",
+        "tool_arguments": {},
+        "decision_reason": "",
+        "tool_calls": [],
+        "tool_results": [],
+        "observations": [],
+        "sources": [],
+        "errors": [{"stage": stage, "error": f"{type(exc).__name__}: {exc}"}],
+        "iteration_count": 0,
+        "max_iterations": 0,
+        "final_answer": message,
+        "status": "failed",
+        "needs_input": False,
+        "requested_input": "",
+        "limit_reached": False,
+    }
+
+
 class NetworkFaultAgent:
     """Agentic network troubleshooting assistant (LangGraph)."""
 
@@ -21,18 +44,35 @@ class NetworkFaultAgent:
         self.graph = build_workflow(decision_llm=decision_llm, generation_llm=generation_llm)
 
     def invoke(self, question: str, user_features: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Run the agent and return the full final state.
+        """Run the agent and return the full final state. Never raises for bad input.
+
+        Invalid input (empty question, wrong types) or an unexpected internal error
+        returns a state with status "failed", an explanation in ``final_answer`` and
+        the problem in ``errors``.
 
         Args:
             question: Natural-language troubleshooting question.
             user_features: Optional real telemetry for the ML severity model.
         """
-        state = create_initial_state(question, user_features, self.max_iterations)
-        # Each loop is 3 nodes (decision, tool, observe) + final decision + generation.
-        result = self.graph.invoke(
-            state, config={"recursion_limit": 3 * self.max_iterations + 5}
-        )
+        try:
+            state = create_initial_state(question, user_features, self.max_iterations)
+        except ValueError as exc:
+            logger.warning("Invalid input: %s", exc)
+            return _failed_state(question, f"Invalid input: {exc}", "input", exc)
+
+        try:
+            # Each loop is 3 nodes (decision, tool, observe) + final decision + generation.
+            result = self.graph.invoke(
+                state, config={"recursion_limit": 3 * self.max_iterations + 5}
+            )
+        except Exception as exc:  # last line of defence: never crash the caller
+            logger.exception("Agent run failed")
+            return _failed_state(
+                question, f"The agent hit an unexpected error: {type(exc).__name__}: {exc}", "agent", exc
+            )
+
         logger.info("Agent finished: %s, %s tool calls", result.get("status"), result.get("iteration_count"))
+        logger.info("Final agent response:\n%s",result.get("final_answer", ""),)
         return result
 
     def ask(self, question: str, user_features: dict[str, Any] | None = None) -> str:
@@ -45,17 +85,94 @@ class NetworkFaultAgent:
         """Return the compiled graph (for visualisation / inspection)."""
         return self.graph
 
-
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    result = NetworkFaultAgent().invoke(
-        "What are the possible causes of packet loss and how can I troubleshoot it?"
+    import json
+    import os
+
+    os.makedirs("test_logs", exist_ok=True)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(message)s",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(
+                "test_logs/agent_run.log",
+                encoding="utf-8",
+            ),
+        ],
     )
+
+    agent = NetworkFaultAgent()
+
+    print("\n=== Network Fault Support Assistant ===")
+
+    question = input("\nEnter your network question: ").strip()
+
+    if not question:
+        print("Question cannot be empty.")
+        raise SystemExit(1)
+
+    features = None
+
+    raw_features = input(
+        "\nEnter real network telemetry as JSON "
+        "(or press Enter to skip): "
+    ).strip()
+
+    if raw_features:
+        try:
+            features = json.loads(raw_features)
+
+            if not isinstance(features, dict) or not features:
+                raise ValueError("Telemetry must be a non-empty JSON object.")
+
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(f"Invalid telemetry: {exc}")
+            raise SystemExit(1)
+
+    result = agent.invoke(
+        question=question,
+        user_features=features,
+    )
+
+    # If ML was requested but telemetry was missing,
+    # collect it and run the agent again.
+    if result.get("needs_input"):
+        print("\n" + result["final_answer"])
+
+        raw_features = input(
+            "\nEnter your actual network telemetry as JSON: "
+        ).strip()
+
+        try:
+            features = json.loads(raw_features)
+
+            if not isinstance(features, dict) or not features:
+                raise ValueError("Telemetry must be a non-empty JSON object.")
+
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(f"Invalid telemetry: {exc}")
+            raise SystemExit(1)
+
+        result = agent.invoke(
+            question=question,
+            user_features=features,
+        )
+
+    print("\n" + "=" * 60)
+    print("FINAL ANSWER")
+    print("=" * 60)
     print(result["final_answer"])
-    print(f"\nStatus: {result['status']} | Tool calls: {result['iteration_count']}")
+
+    print(f"\nStatus: {result['status']}")
+    print(f"Tool calls: {result['iteration_count']}")
+
     for call in result["tool_calls"]:
-        print(f"- {call['iteration']}. {call['tool']} ({call['status']})")
-    for source in result["sources"]:
-        print(f"- source: {source}")
+        print(
+            f"- {call['iteration']}. "
+            f"{call['tool']} ({call['status']})"
+        )
+
     for error in result["errors"]:
-        print(f"- error: {error}")
+        print(f"- Error: {error}")

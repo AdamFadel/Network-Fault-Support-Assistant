@@ -36,6 +36,7 @@ class NetworkFaultAgentState(TypedDict, total=False):
     status: AgentStatus
     needs_input: bool
     requested_input: str
+    limit_reached: bool  # True when the loop stopped because of the call limit
 
 
 def validate_max_iterations(value: Any) -> int:
@@ -79,4 +80,5 @@ def create_initial_state(
         "status": "running",
         "needs_input": False,
         "requested_input": "",
+        "limit_reached": False,
     }

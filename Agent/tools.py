@@ -1,13 +1,16 @@
-"""Tools the agent can call: ChromaDB, Neo4j and the ML model.
+"""The three tools of the agent, as LangChain tools: ChromaDB, Neo4j and ML.
 
-Backends are imported lazily, so importing the Agent package does not load
-the embedding model or connect to a database, and one broken backend cannot
-stop the other tools from working.
+Each @tool function's name, docstring and arguments are what the Decision LLM
+is told about the tool. Backends are imported lazily, so importing the Agent
+package does not load the embedding model or connect to a database, and one
+broken backend cannot stop the other tools from working.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
+
+from langchain_core.tools import tool
 
 
 def _check_int(name: str, value: Any, low: int, high: int) -> None:
@@ -15,8 +18,9 @@ def _check_int(name: str, value: Any, low: int, high: int) -> None:
         raise ValueError(f"{name} must be an integer between {low} and {high}.")
 
 
-def chroma_search(query: str, top_k: int = 3) -> dict[str, Any]:
-    """Semantic search over the troubleshooting documents (ChromaDB)."""
+@tool
+def chroma_search_tool(query: str, top_k: int = 3) -> dict[str, Any]:
+    """Search the network troubleshooting documents (ChromaDB). Use it for explanations, error descriptions and troubleshooting steps. Returns text passages with their source."""
     if not isinstance(query, str) or not query.strip():
         raise ValueError("ChromaDB query must be a non-empty string.")
     _check_int("top_k", top_k, 1, 10)
@@ -27,11 +31,9 @@ def chroma_search(query: str, top_k: int = 3) -> dict[str, Any]:
     return {"result_count": len(documents), "documents": documents}
 
 
-def neo4j_search(question: str, limit: int = 10) -> dict[str, Any]:
-    """Keyword search of the knowledge graph (devices, faults, causes, procedures).
-
-    Possible causes in the graph are not confirmed diagnoses.
-    """
+@tool
+def neo4j_graph_tool(question: str, limit: int = 10) -> dict[str, Any]:
+    """Query the network knowledge graph (Neo4j). Use it for relationships between devices, events, faults, possible causes and diagnostic procedures. Possible causes are not confirmed diagnoses."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Graph question must be a non-empty string.")
     _check_int("limit", limit, 1, 50)
@@ -41,8 +43,9 @@ def neo4j_search(question: str, limit: int = 10) -> dict[str, Any]:
     return query_network_graph(question=question.strip(), limit=limit)
 
 
-def ml_predict(features: dict[str, Any]) -> dict[str, Any]:
-    """Predict fault severity (0, 1, 2) from real structured features only."""
+@tool
+def ml_prediction_tool(features: dict[str, Any]) -> dict[str, Any]:
+    """Predict network fault severity (0 normal, 1 moderate, 2 severe) with the trained ML model. Only usable with real structured network features; never invent values."""
     if not isinstance(features, dict) or not features:
         raise ValueError("ML prediction requires actual structured network features.")
 
@@ -51,12 +54,17 @@ def ml_predict(features: dict[str, Any]) -> dict[str, Any]:
     return predict_fault(features=features)
 
 
-# Looked up at call time, so tests can swap in fakes.
-TOOL_REGISTRY: dict[str, Callable[..., dict[str, Any]]] = {
-    "chroma": chroma_search,
-    "neo4j": neo4j_search,
-    "ml": ml_predict,
+# Name used by the Decision LLM -> tool. Looked up at call time (tests swap in fakes).
+TOOL_REGISTRY: dict[str, Any] = {
+    "chroma": chroma_search_tool,
+    "neo4j": neo4j_graph_tool,
+    "ml": ml_prediction_tool,
 }
+
+
+def describe_tools() -> str:
+    """One line per tool, built from each tool's own description, for the prompt."""
+    return "\n".join(f"- {name}: {t.description}" for name, t in TOOL_REGISTRY.items())
 
 
 def execute_tool(
@@ -69,8 +77,8 @@ def execute_tool(
     def fail(message: str) -> dict[str, Any]:
         return {"tool": tool_name, "success": False, "data": None, "error": message}
 
-    function = TOOL_REGISTRY.get(tool_name)
-    if function is None:
+    selected = TOOL_REGISTRY.get(tool_name)
+    if selected is None:
         return fail(f"Unknown tool: {tool_name}")
     if not isinstance(arguments, dict):
         return fail("Tool arguments must be a dictionary.")
@@ -81,7 +89,7 @@ def execute_tool(
         arguments = {"features": features}
 
     try:
-        data = function(**arguments)
+        data = selected.invoke(arguments)
     except Exception as exc:  # isolate tool failures from the workflow
         return fail(f"{type(exc).__name__}: {exc}")
 

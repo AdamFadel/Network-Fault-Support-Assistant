@@ -8,17 +8,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 from Agent.state import NetworkFaultAgentState
-from Agent.tools import execute_tool
+from Agent.tools import TOOL_REGISTRY, describe_tools, execute_tool
+
+logger = logging.getLogger(__name__)
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -66,43 +69,122 @@ def _node_name(node: dict[str, Any]) -> str:
     return str(props.get("name") or props.get("title") or props.get("source_id") or "?")
 
 
-def summarize(tool: str, data: Any, text_limit: int = 200) -> str:
-    """Short plain-text view of a tool result (used in prompts)."""
+def compact(tool: str, data: Any, text_limit: int = 200) -> dict[str, Any]:
+    """Short, structured (JSON-able) view of a tool result for the LLM prompts."""
     if not isinstance(data, dict):
-        return _clip(data, text_limit)
+        return {"value": _clip(data, text_limit)}
 
     if tool == "chroma":
         docs = data.get("documents", [])
-        if not docs:
-            return "No documents found."
-        return "\n".join(
-            f"- [{d.get('source')} | {d.get('topic')}] {_clip(d.get('text', ''), text_limit)}"
-            for d in docs
-        )
+        return {
+            "result_count": len(docs),
+            "documents": [
+                {
+                    "source": d.get("source"),
+                    "topic": d.get("topic"),
+                    "text": _clip(d.get("text", ""), text_limit),
+                }
+                for d in docs
+            ],
+        }
 
     if tool == "neo4j":
-        nodes, rels = data.get("nodes", []), data.get("relationships", [])
-        if not nodes:
-            return "No matching graph nodes."
-        node_part = ", ".join(
-            f"{(n.get('labels') or ['Node'])[0]}:{_node_name(n)}" for n in nodes[:15]
-        )
-        rel_part = "; ".join(
-            f"{_node_name(r['start'])} -[{r['type']}]-> {_node_name(r['end'])}"
-            for r in rels[:15]
-            if "start" in r and "end" in r
-        )
-        note = " (ambiguous match)" if data.get("ambiguous") else ""
-        return f"Nodes: {node_part}\nRelationships: {rel_part or 'none'}{note}"
+        nodes = []
+        for node in data.get("nodes", []):
+            labels = node.get("labels") or ["Node"]
+            if "Source" in labels:  # citations are reported separately
+                continue
+            props = node.get("properties", {})
+            detail = props.get("instructions") or props.get("description")
+            item = {"type": labels[0], "name": _node_name(node)}
+            if detail:
+                item["detail"] = _clip(detail, text_limit)
+            nodes.append(item)
+
+        relationships = []
+        for rel in data.get("relationships", []):
+            if rel.get("type") == "SUPPORTED_BY" or "start" not in rel or "end" not in rel:
+                continue  # SUPPORTED_BY is only a citation link
+            item = {
+                "from": _node_name(rel["start"]),
+                "relation": rel["type"],
+                "to": _node_name(rel["end"]),
+            }
+            note = rel.get("properties", {}).get("qualification")
+            if note:
+                item["note"] = _clip(note, text_limit)
+            relationships.append(item)
+
+        return {
+            "nodes": nodes[:20],
+            "relationships": relationships[:25],
+            "ambiguous_match": bool(data.get("ambiguous")),
+        }
 
     if tool == "ml":
-        return (
-            f"Predicted severity {data.get('predicted_severity')} "
-            f"({data.get('severity_description')}), "
-            f"probabilities {data.get('probabilities')}"
-        )
+        return {
+            key: data.get(key)
+            for key in ("predicted_severity", "severity_description", "probabilities", "model_used")
+        }
 
-    return _clip(_json(data), text_limit)
+    return {"value": _clip(_json(data), text_limit)}
+
+
+def _observation(result: dict[str, Any], text_limit: int = 200) -> dict[str, Any]:
+    """One tool result as the structured record the Decision LLM reads."""
+    record: dict[str, Any] = {
+        "iteration": result["iteration"],
+        "tool": result["tool"],
+        "success": result["success"],
+    }
+    if result["success"]:
+        record["result"] = compact(result["tool"], result["data"], text_limit)
+    else:
+        record["error"] = result["error"]
+    return record
+
+
+def _footer(state: NetworkFaultAgentState) -> str:
+    """Facts added by code (not by the LLM): the sources list and any limit note."""
+    parts = []
+
+    sources = state.get("sources", [])
+    if sources:
+        lines = []
+        for src in sources:
+            if src.get("type") == "graph_source":
+                line = f"- {src.get('title') or src.get('source_id')}"
+                if src.get("publisher"):
+                    line += f" ({src['publisher']})"
+                if src.get("url"):
+                    line += f" - {src['url']}"
+            else:
+                line = f"- {src.get('source')}"
+                if src.get("topic"):
+                    line += f" (topic: {src['topic']})"
+            if line not in lines:
+                lines.append(line)
+        parts.append("Sources:\n" + "\n".join(lines))
+
+    if state.get("limit_reached"):
+        calls = state.get("tool_calls", [])
+        used = {c["tool"] for c in calls}
+        failed = sorted({c["tool"] for c in calls if c["status"] == "failed"})
+        not_used = [t for t in ("chroma", "neo4j") if t not in used]
+        if state.get("user_features") and "ml" not in used:
+            not_used.append("ml")
+        note = (
+            f"Note: the investigation stopped after {state.get('iteration_count', 0)} tool "
+            f"call(s) because the limit of {state.get('max_iterations')} was reached, "
+            "so some questions may remain unresolved."
+        )
+        if not_used:
+            note += f" Not consulted: {', '.join(not_used)}."
+        if failed:
+            note += f" Failed tools: {', '.join(failed)}."
+        parts.append(note)
+
+    return "\n\n".join(parts)
 
 
 def extract_sources(tool: str, data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -170,7 +252,7 @@ def build_workflow(decision_llm=None, generation_llm=None):
     def finish(reason: str, **extra: Any) -> dict[str, Any]:
         return {"selected_tool": "finish", "tool_arguments": {}, "decision_reason": reason, **extra}
 
-    def decision_node(state: NetworkFaultAgentState) -> dict[str, Any]:
+    def decide(state: NetworkFaultAgentState) -> dict[str, Any]:
         question = state["question"]
         features = state.get("user_features")
         calls = state.get("tool_calls", [])
@@ -178,21 +260,23 @@ def build_workflow(decision_llm=None, generation_llm=None):
         limit = state.get("max_iterations", MAX_ITERATIONS)
 
         if used >= limit:
-            return finish("Tool-call limit reached.")
+            return finish("Tool-call limit reached.", limit_reached=True)
 
         done = "\n".join(
             f"{c['iteration']}. {c['tool']} {_json(c['arguments']) if c['tool'] != 'ml' else ''}"
             f" -> {c['status']}"
             for c in calls
         ) or "none yet"
-        observations = "\n\n".join(state.get("observations", [])) or "none yet"
+        observations = "\n".join(
+            m.content for m in state.get("messages", []) if isinstance(m, ToolMessage)
+        ) or "none yet"
 
         prompt = f"""You decide the next step for a network fault support assistant.
 
-Actions:
-- chroma: search troubleshooting documentation (explanations, fix steps).
-- neo4j: search the knowledge graph (devices, faults, possible causes, procedures, relationships).
-- ml: predict fault severity. Only possible when structured telemetry is provided.
+Tools (use the name before the colon):
+{describe_tools()}
+
+Other actions:
 - request_input: ask the user for telemetry, only if they explicitly want a severity prediction and none was provided.
 - finish: the evidence is enough to answer.
 
@@ -201,6 +285,7 @@ Rules:
 - If a result was empty or weak, retry the same tool with a DIFFERENT, more specific query.
 - If the graph shows related devices, faults or causes, you may search for one of them next.
 - Never repeat an identical call. Never invent telemetry. Possible causes are not confirmed diagnoses.
+- For troubleshooting questions, use BOTH chroma (documentation) and neo4j (graph) before finishing, unless one of them failed or returned nothing.
 - Finish as soon as you can answer well.
 
 QUESTION: {question}
@@ -209,7 +294,7 @@ CALLS USED: {used}/{limit}
 CALLS SO FAR:
 {done}
 
-OBSERVATIONS:
+OBSERVATIONS (one JSON record per tool call):
 {observations}
 """
         extra: dict[str, Any] = {}
@@ -250,7 +335,19 @@ OBSERVATIONS:
 
         arguments = _build_arguments(decision, tool, question, features)
         if _call_key(tool, arguments) in {_call_key(c["tool"], c["arguments"]) for c in calls}:
-            return finish("This exact call was already made, so it cannot add information.", **extra)
+            # The model repeated an earlier call. Use a source it has not tried yet
+            # (with the user's own question) rather than stopping with evidence missing.
+            tried = {c["tool"] for c in calls}
+            untried = [t for t in ("chroma", "neo4j") if t not in tried]
+            if not untried:
+                return finish(
+                    f"The model repeated an earlier {tool} call and every source was already used.",
+                    **extra,
+                )
+            repeated = tool
+            tool = untried[0]
+            arguments = _build_arguments(ToolDecision(tool=tool, reason=""), tool, question, features)
+            reason = f"The model repeated an earlier {repeated} call, so {tool} was used instead because it has not been consulted yet."
 
         return {
             "selected_tool": tool,
@@ -258,6 +355,32 @@ OBSERVATIONS:
             "decision_reason": reason,
             **extra,
         }
+
+    def decision_node(state: NetworkFaultAgentState) -> dict[str, Any]:
+        """Run the decision and log it: iteration, action, reasoning, tool input."""
+        update = decide(state)
+        step = state.get("iteration_count", 0) + 1
+        action = update["selected_tool"]
+        if update.get("needs_input"):
+            action = "request_input"
+        logger.info(
+            "[iter %d/%d] action=%s | reason=%s | input=%s",
+            step,
+            state.get("max_iterations", MAX_ITERATIONS),
+            action,
+            _clip(update.get("decision_reason", ""), 200),
+            _clip(json.dumps(update.get("tool_arguments", {}), default=str), 300),
+        )
+        if update["selected_tool"] != "finish":
+            update["messages"] = [AIMessage(
+                content=update.get("decision_reason", ""),
+                tool_calls=[{
+                    "name": TOOL_REGISTRY[update["selected_tool"]].name,
+                    "args": update["tool_arguments"],
+                    "id": f"call_{step}",
+                }],
+            )]
+        return update
 
     # ---- Node 2: tool execution ----------------------------------------------
 
@@ -277,12 +400,21 @@ OBSERVATIONS:
                     seen.add(_source_key(source))
                     new_sources.append(source)
 
+        logger.info(
+            "[iter %d] output tool=%s status=%s | %s",
+            iteration,
+            tool,
+            "success" if success else "failed",
+            _clip(json.dumps(compact(tool, data, 120), default=str) if success else error, 400),
+        )
+
         updates: dict[str, Any] = {
             "iteration_count": iteration,
             "tool_calls": [{
                 "tool": tool,
                 "arguments": arguments,
                 "iteration": iteration,
+                "reason": state.get("decision_reason", ""),
                 "status": "success" if success else "failed",
                 "error": error,
             }],
@@ -307,13 +439,14 @@ OBSERVATIONS:
     # ---- Node 3: observe ------------------------------------------------------
 
     def observation_node(state: NetworkFaultAgentState) -> dict[str, Any]:
-        """Turn the latest result into a short note for the Decision LLM."""
+        """Add the latest result to the conversation as a short structured (JSON) ToolMessage."""
         result = state["tool_results"][-1]
-        if result["success"]:
-            body = summarize(result["tool"], result["data"])
-        else:
-            body = f"FAILED: {result['error']}"
-        return {"observations": [f"[{result['iteration']}] {result['tool']}:\n{body}"]}
+        content = json.dumps(_observation(result), ensure_ascii=False, default=str)
+        return {"messages": [ToolMessage(
+            content=content,
+            tool_call_id=f"call_{result['iteration']}",
+            name=TOOL_REGISTRY[result["tool"]].name,
+        )]}
 
     # ---- Node 4: Generation LLM -----------------------------------------------
 
@@ -322,37 +455,37 @@ OBSERVATIONS:
         results = state.get("tool_results", [])
         needs_input = state.get("needs_input", False)
         requested = state.get("requested_input", "")
+        limit_reached = state.get("limit_reached", False)
         status = "awaiting_input" if needs_input else "completed"
 
         # Nothing retrieved and we are only waiting for input: don't guess.
         if needs_input and not any(r["success"] for r in results):
-            return {"final_answer": requested, "status": status}
+            return {"final_answer": requested, "status": status, "messages": [AIMessage(content=requested)]}
 
-        evidence = "\n\n".join(
-            f"[{r['tool']}] "
-            + (summarize(r["tool"], r["data"], text_limit=600) if r["success"] else f"FAILED: {r['error']}")
-            for r in results
-        ) or "No evidence was retrieved."
+        evidence = _json([_observation(r, text_limit=500) for r in results]) if results else "[]"
 
         prompt = f"""Answer the user's network question using ONLY the evidence below.
 
 QUESTION: {question}
 
-EVIDENCE:
+EVIDENCE (JSON, one record per tool call; an empty list means nothing was retrieved):
 {evidence}
 
-SOURCES:
-{_json(state.get("sources", []))}
+STOPPED BY CALL LIMIT: {"yes" if limit_reached else "no"}
 
 Rules:
-- Answer the actual question; stay on the problem described.
-- Separate what the evidence shows from possible causes. A possible cause is never a confirmed diagnosis.
-- Do not invent measurements, predictions or source details.
-- If evidence is missing or a tool failed, say so.
-- Include an ML prediction section only if an ML prediction was made.
+- Use only facts, causes and steps that appear in the evidence. Do NOT add causes or steps from your own knowledge.
+- Troubleshooting steps must come from a "Procedure" node, a relationship note, or document text in the evidence. Do not repeat a step.
+- A cause marked as possible is never a confirmed diagnosis. Keep findings and possible causes separate.
+- Do not invent measurements, predictions, numbers or sources.
+- If the evidence is empty, failed or does not answer part of the question, say so plainly.
+- If STOPPED BY CALL LIMIT is yes, say in the Summary what was found and what is still unresolved.
+- Include an ML prediction section only if an ML prediction is in the evidence.
+- Do NOT write a Sources section; it is added automatically.
 
-Format: Summary, Findings from evidence, Possible causes, Recommended troubleshooting steps, Sources (titles/URLs if available).
+Format: Summary, Findings from evidence, Possible causes, Recommended troubleshooting steps.
 """
+        errors: dict[str, Any] = {}
         try:
             response = generation_llm.invoke([
                 SystemMessage(content="You are a careful network support engineer. Never fabricate evidence."),
@@ -363,13 +496,14 @@ Format: Summary, Findings from evidence, Possible causes, Recommended troublesho
             error = f"{type(exc).__name__}: {exc}"
             answer = f"The answer could not be generated ({error}).\n\nCollected evidence:\n{evidence}"
             status = "failed"
-            extra = {"errors": [{"stage": "generation", "error": error}]}
-        else:
-            extra = {}
+            errors = {"errors": [{"stage": "generation", "error": error}]}
 
+        footer = _footer(state)
+        if footer:
+            answer = f"{answer}\n\n{footer}"
         if needs_input and requested:
             answer = f"{answer}\n\n{requested}"
-        return {"final_answer": answer, "status": status, **extra}
+        return {"final_answer": answer, "status": status, "messages": [AIMessage(content=answer)], **errors}
 
     # ---- Routing & graph ------------------------------------------------------
 
