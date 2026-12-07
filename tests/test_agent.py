@@ -8,7 +8,7 @@ These tests use:
 - Fake LLMs for predictable workflow decisions and final responses
 
 Run from the project root:
-    python -m pytest Agent/test_agent.py -v -s
+    python -m pytest tests/test_agent.py -v -s
 """
 
 from __future__ import annotations

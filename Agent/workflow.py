@@ -1,5 +1,9 @@
+"""LangGraph workflow following the target architecture:
 
-"""LangGraph workflow for the Network Fault Support Assistant."""
+    User question -> Decision LLM -> (tool needed?)
+        yes -> tool -> observe -> back to Decision LLM   (max 5 calls)
+        no  -> Generation LLM -> grounded answer
+"""
 
 from __future__ import annotations
 
@@ -9,786 +13,385 @@ from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
-
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
-
-from langgraph.graph import StateGraph, START, END
 
 from Agent.state import NetworkFaultAgentState
 from Agent.tools import execute_tool
 
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-# =========================================================
-# CONFIGURATION
-# =========================================================
+# `or` (not a getenv default) so an empty value in .env still falls back.
+LLM_PROVIDER = (os.getenv("LLM_PROVIDER") or "ollama").lower()
+LLM_MODEL = os.getenv("LLM_MODEL") or "qwen2.5:3b"
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-load_dotenv(PROJECT_ROOT / ".env")
+try:
+    MAX_ITERATIONS = min(max(int(os.getenv("MAX_ITERATIONS") or 5), 1), 5)
+except ValueError:
+    MAX_ITERATIONS = 5
 
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").lower()
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:3b")
-
-MAX_ITERATIONS = min(
-    max(int(os.getenv("MAX_ITERATIONS", "5")), 1),
-    5,
+REQUEST_INPUT_MESSAGE = (
+    "To predict fault severity I need real structured network telemetry that "
+    "matches the trained model's input features (a feature dictionary or a "
+    "telemetry record). I cannot predict from a text description alone."
 )
 
-AVAILABLE_TOOL_NAMES = ("chroma", "neo4j", "ml")
 
-
-# =========================================================
-# STRUCTURED DECISION OUTPUT
-# =========================================================
+# ---------------------------------------------------------------- decision schema
 
 class ToolDecision(BaseModel):
-    """Structured decision returned by the Decision LLM."""
+    """What the Decision LLM returns each step."""
 
-    tool: Literal[
-    "chroma",
-    "neo4j",
-    "ml",
-    "request_input",
-    "finish",
-    ] = Field(
-    description=(
-        "Select a tool, request missing user input, "
-        "or finish."
+    tool: Literal["chroma", "neo4j", "ml", "request_input", "finish"]
+    reason: str = Field(description="Why this action was chosen.")
+    query: str | None = Field(default=None, description="Query for chroma or neo4j.")
+    top_k: int = Field(default=3, ge=1, le=10)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+# ---------------------------------------------------------------- helpers
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str, indent=2)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _node_name(node: dict[str, Any]) -> str:
+    props = node.get("properties", {})
+    return str(props.get("name") or props.get("title") or props.get("source_id") or "?")
+
+
+def summarize(tool: str, data: Any, text_limit: int = 200) -> str:
+    """Short plain-text view of a tool result (used in prompts)."""
+    if not isinstance(data, dict):
+        return _clip(data, text_limit)
+
+    if tool == "chroma":
+        docs = data.get("documents", [])
+        if not docs:
+            return "No documents found."
+        return "\n".join(
+            f"- [{d.get('source')} | {d.get('topic')}] {_clip(d.get('text', ''), text_limit)}"
+            for d in docs
         )
-    )
 
-    reason: str = Field(
-        description="Why this tool is needed or why the agent can finish."
-    )
+    if tool == "neo4j":
+        nodes, rels = data.get("nodes", []), data.get("relationships", [])
+        if not nodes:
+            return "No matching graph nodes."
+        node_part = ", ".join(
+            f"{(n.get('labels') or ['Node'])[0]}:{_node_name(n)}" for n in nodes[:15]
+        )
+        rel_part = "; ".join(
+            f"{_node_name(r['start'])} -[{r['type']}]-> {_node_name(r['end'])}"
+            for r in rels[:15]
+            if "start" in r and "end" in r
+        )
+        note = " (ambiguous match)" if data.get("ambiguous") else ""
+        return f"Nodes: {node_part}\nRelationships: {rel_part or 'none'}{note}"
 
-    query: str | None = Field(
-        default=None,
-        description="Search query for ChromaDB or question for Neo4j."
-    )
+    if tool == "ml":
+        return (
+            f"Predicted severity {data.get('predicted_severity')} "
+            f"({data.get('severity_description')}), "
+            f"probabilities {data.get('probabilities')}"
+        )
 
-    top_k: int = Field(
-        default=3,
-        ge=1,
-        le=10,
-        description="Number of ChromaDB documents to retrieve."
-    )
-
-    limit: int = Field(
-        default=10,
-        ge=1,
-        le=50,
-        description="Maximum number of Neo4j graph nodes."
-    )
-
-
-# =========================================================
-# HELPER FUNCTIONS
-# =========================================================
-
-def _serialize(value: Any) -> str:
-    """Convert objects into JSON-safe strings."""
-
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        default=str,
-        indent=2,
-    )
+    return _clip(_json(data), text_limit)
 
 
-def _source_key(source: dict[str, Any]) -> tuple:
-    """Create a stable key for identifying duplicate sources."""
-
-    return (
-        source.get("type"),
-        source.get("source"),
-        source.get("source_id"),
-        source.get("url"),
-        source.get("chunk_index"),
-    )
-
-
-def _extract_sources(
-    tool_name: str,
-    data: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Extract source information from successful tool results."""
-
+def extract_sources(tool: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pull citation info out of a successful tool result."""
     sources: list[dict[str, Any]] = []
-
-    if tool_name == "chroma":
-        for document in data.get("documents", []):
-            source = document.get("source")
-
-            if source:
+    if tool == "chroma":
+        for doc in data.get("documents", []):
+            if doc.get("source"):
                 sources.append({
                     "type": "document",
-                    "source": source,
-                    "topic": document.get("topic"),
-                    "chunk_index": document.get("chunk_index"),
+                    "source": doc["source"],
+                    "topic": doc.get("topic"),
+                    "chunk_index": doc.get("chunk_index"),
                 })
-
-    elif tool_name == "neo4j":
-        for graph_source in data.get("sources", []):
-            properties = graph_source.get("properties", {})
-
+    elif tool == "neo4j":
+        for item in data.get("sources", []):
+            props = item.get("properties", {})
             sources.append({
                 "type": "graph_source",
-                "source_id": properties.get("source_id"),
-                "title": properties.get("title"),
-                "url": properties.get("url"),
-                "publisher": properties.get("publisher"),
-                "topic": properties.get("topic"),
+                "source_id": props.get("source_id"),
+                "title": props.get("title"),
+                "url": props.get("url"),
+                "publisher": props.get("publisher"),
             })
-
     return sources
 
 
-def _get_attempted_tools(
-    tool_results: list[dict[str, Any]],
-) -> set[str]:
-    """Return the names of tools already executed in this request."""
-
-    return {
-        result.get("tool")
-        for result in tool_results
-        if result.get("tool") in AVAILABLE_TOOL_NAMES
-    }
+def _source_key(source: dict[str, Any]) -> tuple:
+    return tuple(source.get(k) for k in ("type", "source", "source_id", "url", "chunk_index"))
 
 
-def _get_available_tools(
-    user_features: dict[str, Any] | None,
-    tool_results: list[dict[str, Any]],
-) -> list[str]:
-    """Return tools that have not already been executed."""
-
-    attempted = _get_attempted_tools(tool_results)
-
-    available = [
-        tool_name
-        for tool_name in ("chroma", "neo4j")
-        if tool_name not in attempted
-    ]
-
-    # ML requires actual structured telemetry.
-    if user_features and "ml" not in attempted:
-        available.append("ml")
-
-    return available
+def _call_key(tool: str, arguments: dict[str, Any]) -> str:
+    return f"{tool}:{json.dumps(arguments, sort_keys=True, default=str)}"
 
 
-def _fallback_tool(
-    question: str,
-    available_tools: list[str],
-) -> str:
-    """
-    Select another available tool when the Decision LLM
-    unnecessarily selects a tool that has already run.
-    """
+def _build_arguments(decision: ToolDecision, tool: str, question: str, features) -> dict[str, Any]:
+    query = (decision.query or question).strip()
+    if tool == "chroma":
+        return {"query": query, "top_k": decision.top_k}
+    if tool == "neo4j":
+        return {"question": query, "limit": decision.limit}
+    return {"features": features}  # ml
 
-    if not available_tools:
-        return "finish"
 
-    question_lower = question.lower()
+# ---------------------------------------------------------------- workflow
 
-    # Prefer documentation for explanations and troubleshooting.
-    documentation_keywords = (
-        "troubleshoot",
-        "troubleshooting",
-        "how to fix",
-        "how can i fix",
-        "how do i fix",
-        "steps",
-        "manual",
-        "documentation",
-        "explain",
-        "what causes",
-    )
-
-    # Prefer graph investigation for relationships and components.
-    graph_keywords = (
-        "relationship",
-        "relationships",
-        "connected",
-        "connection between",
-        "related devices",
-        "components",
-        "knowledge graph",
-        "possible causes",
-        "causes of",
-    )
-
-    if (
-        "neo4j" in available_tools
-        and any(word in question_lower for word in graph_keywords)
-    ):
-        return "neo4j"
-
-    if (
-        "chroma" in available_tools
-        and any(word in question_lower for word in documentation_keywords)
-    ):
-        return "chroma"
-
-    # Use the first remaining available tool as a safe fallback.
-    return available_tools[0]
-# =========================================================
-# BUILD WORKFLOW
-# =========================================================
-
-def build_workflow(
-    decision_llm=None,
-    generation_llm=None,
-):
-    """Build and compile the complete LangGraph workflow."""
-
-    if LLM_PROVIDER != "ollama" and decision_llm is None:
-        raise ValueError(
-            f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}. "
-            "This implementation currently supports Ollama."
-        )
+def build_workflow(decision_llm=None, generation_llm=None):
+    """Build and compile the LangGraph workflow."""
 
     if decision_llm is None:
-        decision_llm = ChatOllama(
-            model=LLM_MODEL,
-            temperature=0,
-        )
+        if LLM_PROVIDER != "ollama":
+            raise ValueError(
+                f"Unsupported LLM_PROVIDER '{LLM_PROVIDER}'. Only 'ollama' is supported; "
+                "pass your own decision_llm to use another model."
+            )
+        from langchain_ollama import ChatOllama  # lazy: only needed here
 
-    if generation_llm is None:
-        generation_llm = decision_llm
+        decision_llm = ChatOllama(model=LLM_MODEL, temperature=0)
 
+    generation_llm = generation_llm or decision_llm
     decision_chain = decision_llm.with_structured_output(ToolDecision)
 
-    # -----------------------------------------------------
-    # NODE 1: DECISION LLM
-    # -----------------------------------------------------
+    # ---- Node 1: Decision LLM -------------------------------------------------
 
-    def decision_node(
-        state: NetworkFaultAgentState,
-    ) -> dict[str, Any]:
-        """Select the next tool based on the question and observations."""
+    def finish(reason: str, **extra: Any) -> dict[str, Any]:
+        return {"selected_tool": "finish", "tool_arguments": {}, "decision_reason": reason, **extra}
 
-        iteration_count = state.get("iteration_count", 0)
-        max_iterations = state.get("max_iterations", MAX_ITERATIONS)
-
-        if iteration_count >= max_iterations:
-            return {
-                "selected_tool": "finish",
-                "tool_arguments": {},
-                "decision_reason": (
-                    "Maximum tool execution limit reached. "
-                    "Generate the final response using collected evidence."
-                ),
-            }
-
+    def decision_node(state: NetworkFaultAgentState) -> dict[str, Any]:
         question = state["question"]
-        user_features = state.get("user_features")
-        previous_results = state.get("tool_results", [])
+        features = state.get("user_features")
+        calls = state.get("tool_calls", [])
+        used = state.get("iteration_count", 0)
+        limit = state.get("max_iterations", MAX_ITERATIONS)
 
-        attempted_tools = _get_attempted_tools(previous_results)
+        if used >= limit:
+            return finish("Tool-call limit reached.")
 
-        available_tools = _get_available_tools(
-            user_features,
-            previous_results,
-        )
+        done = "\n".join(
+            f"{c['iteration']}. {c['tool']} {_json(c['arguments']) if c['tool'] != 'ml' else ''}"
+            f" -> {c['status']}"
+            for c in calls
+        ) or "none yet"
+        observations = "\n\n".join(state.get("observations", [])) or "none yet"
 
-        if not available_tools:
-            return {
-                "selected_tool": "finish",
-                "tool_arguments": {},
-                "decision_reason": (
-                    "All applicable tools have already been executed. "
-                    "Generate the final response using collected evidence."
-                ),
-            }
+        prompt = f"""You decide the next step for a network fault support assistant.
 
-        decision_prompt = f"""
-You are the Decision LLM of a Network Fault Support Assistant.
+Actions:
+- chroma: search troubleshooting documentation (explanations, fix steps).
+- neo4j: search the knowledge graph (devices, faults, possible causes, procedures, relationships).
+- ml: predict fault severity. Only possible when structured telemetry is provided.
+- request_input: ask the user for telemetry, only if they explicitly want a severity prediction and none was provided.
+- finish: the evidence is enough to answer.
 
-Your responsibility is to investigate network problems by selecting
-the most appropriate tool based on the user's question and previous
-tool observations.
+Rules:
+- Use previous observations to decide what is still missing.
+- If a result was empty or weak, retry the same tool with a DIFFERENT, more specific query.
+- If the graph shows related devices, faults or causes, you may search for one of them next.
+- Never repeat an identical call. Never invent telemetry. Possible causes are not confirmed diagnoses.
+- Finish as soon as you can answer well.
 
-AVAILABLE TOOLS:
+QUESTION: {question}
+TELEMETRY PROVIDED: {"yes" if features else "no"}
+CALLS USED: {used}/{limit}
+CALLS SO FAR:
+{done}
 
-1. chroma
-   Search technical network documentation.
-   Use for troubleshooting instructions, explanations,
-   error descriptions, and technical evidence.
-
-2. neo4j
-   Search the network knowledge graph.
-   Use for network events, devices, faults, possible causes,
-   diagnostic procedures, and relationships.
-
-3. ml
-   Predict fault severity using actual structured network telemetry.
-   Use only when real structured features are provided.
-
-4. request_input
-   Request missing structured network telemetry when the user
-   explicitly asks for an ML severity prediction and no features
-   have been provided.
-   This is an action, NOT an executable tool.
-
-5. finish
-   Finish when sufficient evidence has been collected
-   or no additional investigation is useful.
-
-IMPORTANT TOOL-SELECTION RULES:
-
-- Select tools dynamically according to the user's question.
-- Do not call every tool automatically.
-- Use previous tool results to decide what information is still missing.
-- Do not select a tool that has already been executed.
-- Select another available tool when additional evidence is needed.
-- Use ChromaDB for technical explanations and troubleshooting guidance.
-- Use Neo4j for relationships between devices, faults, causes, and procedures.
-- Use ML when actual structured network measurements are available
-  and severity prediction is relevant.
-- Never invent telemetry values.
-- Do not treat possible causes as confirmed diagnoses.
-- Finish when the available evidence is sufficient.
-- Never exceed the maximum tool-call limit.
-
-AVAILABLE TOOLS FOR THIS DECISION:
-{_serialize(available_tools)}
-
-TOOLS ALREADY EXECUTED:
-{_serialize(sorted(attempted_tools))}
-
-USER QUESTION:
-{question}
-
-AVAILABLE STRUCTURED ML FEATURES:
-{_serialize(user_features)}
-
-PREVIOUS TOOL RESULTS:
-{_serialize(previous_results)}
-
-EXECUTIONS COMPLETED:
-{iteration_count}/{max_iterations}
-
-Choose one action:
-- chroma
-- neo4j
-- ml
-- request_input
-- finish
-
-IMPORTANT:
-- Choose request_input when severity prediction is explicitly
-  requested but structured ML features are missing.
-- Do not choose request_input for ordinary troubleshooting questions.
-- If ML features are available and severity prediction is requested,
-  choose ml.
-- request_input is an action, not a tool execution.
+OBSERVATIONS:
+{observations}
 """
-
+        extra: dict[str, Any] = {}
         try:
             decision = decision_chain.invoke([
-                SystemMessage(
-                    content=(
-                        "You are a careful network troubleshooting "
-                        "agent that selects tools based on evidence."
-                    )
-                ),
-                HumanMessage(content=decision_prompt),
+                SystemMessage(content="You are a careful network troubleshooting agent."),
+                HumanMessage(content=prompt),
             ])
-
-            selected_tool = decision.tool
-            reason = decision.reason
-            arguments: dict[str, Any] = {}
-            if selected_tool == "request_input":
-                # If features already exist, execute ML instead.
-                if user_features:
-                    selected_tool = "ml"
-                    reason = (
-                        "Structured network features are already available. "
-                        "Executing the ML severity prediction."
-                    )
-                else:
-                    requested_input = (
-                        "To predict network fault severity, I need actual "
-                        "structured network telemetry compatible with the "
-                        "trained ML model. Please provide the feature dictionary "
-                        "or a telemetry record matching the ML model's input "
-                        "features. I cannot generate a prediction from the "
-                        "problem description alone."
-                    )
-                    return {
-                        "selected_tool": "finish",
-                        "tool_arguments": {},
-                        "decision_reason": reason,
-                        "needs_input": True,
-                        "requested_input": requested_input,
-                    }
-
-# Never execute ML without actual structured features.
-            if selected_tool == "ml" and not user_features:
-                    requested_input = (
-                    "To predict network fault severity, I need actual "
-                    "structured network telemetry compatible with the "
-                    "trained ML model. Please provide the feature dictionary "
-                    "or a telemetry record matching the ML model's input "
-                    "features. I cannot generate a prediction from the "
-                    "problem description alone."
-                    )
-
-                    return {
-                    "selected_tool": "finish",
-                    "tool_arguments": {},
-                    "decision_reason": reason,
-                    "needs_input": True,
-                    "requested_input": requested_input,
-                    }
- 
-
-            # Do not execute a tool that has already been used.
-            if selected_tool in attempted_tools:
-                fallback_tool = _fallback_tool(
-                    question,
-                    available_tools,
-                )
-
-                reason = (
-                    f"The Decision LLM selected {selected_tool}, "
-                    f"but that tool has already been executed. "
-                    f"Selecting {fallback_tool} instead."
-                    if fallback_tool != "finish"
-                    else "No unused tools remain."
-                )
-
-                selected_tool = fallback_tool
-
-            # ML cannot run without actual structured features.
-            if selected_tool == "ml" and not user_features:
-                selected_tool = "finish"
-                reason = (
-                    "ML prediction requires actual structured network "
-                    "features, but none were provided."
-                )
-
-            if selected_tool == "chroma":
-                arguments = {
-                    "query": (decision.query or question).strip(),
-                    "top_k": decision.top_k,
-                }
-
-            elif selected_tool == "neo4j":
-                arguments = {
-                    "question": (decision.query or question).strip(),
-                    "limit": decision.limit,
-                }
-
-            elif selected_tool == "ml":
-                arguments = {
-                    "features": user_features,
-                }
-
-            return {
-                "selected_tool": selected_tool,
-                "tool_arguments": arguments,
-                "decision_reason": reason,
-            }
-
         except Exception as exc:
-            return {
-                "selected_tool": "finish",
-                "tool_arguments": {},
-                "decision_reason": (
-                    f"Decision LLM failed: {type(exc).__name__}: {exc}"
-                ),
-                "errors": [{
-                    "stage": "decision",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }],
-            }
+            error = f"{type(exc).__name__}: {exc}"
+            extra["errors"] = [{"stage": "decision", "error": error}]
+            if calls:
+                return finish(f"Decision LLM failed ({error}); answering with collected evidence.", **extra)
+            decision = ToolDecision(
+                tool="chroma",
+                reason=f"Decision LLM failed ({error}); defaulting to a document search.",
+            )
 
-    # -----------------------------------------------------
-    # NODE 2: TOOL EXECUTION
-    # -----------------------------------------------------
+        tool, reason = decision.tool, decision.reason
 
-    def tool_node(
-        state: NetworkFaultAgentState,
-    ) -> dict[str, Any]:
-        """Execute the selected tool and save its output."""
+        # request_input and ml both need real telemetry.
+        if tool == "request_input":
+            tool = "ml"
+        if tool == "ml" and not features:
+            return finish(
+                reason,
+                needs_input=True,
+                requested_input=REQUEST_INPUT_MESSAGE,
+                **extra,
+            )
 
-        tool_name = state["selected_tool"]
+        # Never answer without having looked at anything.
+        if tool == "finish" and not calls:
+            tool, reason = "chroma", "At least one evidence lookup is required before answering."
+
+        if tool == "finish":
+            return finish(reason, **extra)
+
+        arguments = _build_arguments(decision, tool, question, features)
+        if _call_key(tool, arguments) in {_call_key(c["tool"], c["arguments"]) for c in calls}:
+            return finish("This exact call was already made, so it cannot add information.", **extra)
+
+        return {
+            "selected_tool": tool,
+            "tool_arguments": arguments,
+            "decision_reason": reason,
+            **extra,
+        }
+
+    # ---- Node 2: tool execution ----------------------------------------------
+
+    def tool_node(state: NetworkFaultAgentState) -> dict[str, Any]:
+        tool = state["selected_tool"]
         arguments = state.get("tool_arguments", {})
         iteration = state.get("iteration_count", 0) + 1
 
-        result = execute_tool(
-            tool_name=tool_name,
-            arguments=arguments,
-            user_features=state.get("user_features"),
-        )
+        result = execute_tool(tool, arguments, user_features=state.get("user_features"))
+        success, data, error = result["success"], result.get("data"), result.get("error")
 
-        success = result["success"]
-        data = result.get("data")
-
-        tool_record = {
-            "tool": tool_name,
-            "arguments": arguments,
-            "iteration": iteration,
-            "status": "success" if success else "failed",
-            "error": result.get("error"),
-        }
-
-        result_record = {
-            "tool": tool_name,
-            "success": success,
-            "data": data,
-            "error": result.get("error"),
-            "iteration": iteration,
-        }
-
-        new_sources = (
-            _extract_sources(tool_name, data)
-            if success and isinstance(data, dict)
-            else []
-        )
-
-        # Deduplicate against sources already collected.
-        existing_source_keys = {
-            _source_key(source)
-            for source in state.get("sources", [])
-        }
-
-        unique_sources = []
-        for source in new_sources:
-            key = _source_key(source)
-
-            if key not in existing_source_keys:
-                unique_sources.append(source)
-                existing_source_keys.add(key)
+        seen = {_source_key(s) for s in state.get("sources", [])}
+        new_sources = []
+        if success and isinstance(data, dict):
+            for source in extract_sources(tool, data):
+                if _source_key(source) not in seen:
+                    seen.add(_source_key(source))
+                    new_sources.append(source)
 
         updates: dict[str, Any] = {
             "iteration_count": iteration,
-            "tool_calls": [tool_record],
-            "tool_results": [result_record],
-            "sources": unique_sources,
+            "tool_calls": [{
+                "tool": tool,
+                "arguments": arguments,
+                "iteration": iteration,
+                "status": "success" if success else "failed",
+                "error": error,
+            }],
+            "tool_results": [{
+                "tool": tool,
+                "success": success,
+                "data": data,
+                "error": error,
+                "iteration": iteration,
+            }],
+            "sources": new_sources,
         }
-
         if not success:
             updates["errors"] = [{
                 "stage": "tool_execution",
-                "tool": tool_name,
+                "tool": tool,
                 "iteration": iteration,
-                "error": result.get("error"),
+                "error": error,
             }]
-
         return updates
 
-    # -----------------------------------------------------
-    # NODE 3: OBSERVATION
-    # -----------------------------------------------------
+    # ---- Node 3: observe ------------------------------------------------------
 
-    def observation_node(
-        state: NetworkFaultAgentState,
-    ) -> dict[str, Any]:
-        """Record the latest tool observation for the next decision."""
+    def observation_node(state: NetworkFaultAgentState) -> dict[str, Any]:
+        """Turn the latest result into a short note for the Decision LLM."""
+        result = state["tool_results"][-1]
+        if result["success"]:
+            body = summarize(result["tool"], result["data"])
+        else:
+            body = f"FAILED: {result['error']}"
+        return {"observations": [f"[{result['iteration']}] {result['tool']}:\n{body}"]}
 
-        results = state.get("tool_results", [])
+    # ---- Node 4: Generation LLM -----------------------------------------------
 
-        if not results:
-            return {}
-
-        latest = results[-1]
-
-        observation = {
-            "tool": latest["tool"],
-            "success": latest["success"],
-            "iteration": latest["iteration"],
-            "result": latest.get("data"),
-            "error": latest.get("error"),
-        }
-
-        message = AIMessage(
-            content=(
-                "TOOL OBSERVATION:\n"
-                + _serialize(observation)
-            )
-        )
-
-        return {
-            "messages": [message],
-        }
-
-    # -----------------------------------------------------
-    # NODE 4: FINAL GENERATION LLM
-    # -----------------------------------------------------
-
-    def generation_node(
-        state: NetworkFaultAgentState,
-    ) -> dict[str, Any]:
-        """Generate the final grounded troubleshooting response."""
-
+    def generation_node(state: NetworkFaultAgentState) -> dict[str, Any]:
         question = state["question"]
         results = state.get("tool_results", [])
-        sources = state.get("sources", [])
-        errors = state.get("errors", [])
-        # Do not ask the generation LLM to invent an input request.
-        # Return the structured request created by the decision node.
-        if state.get("needs_input", False):
-            answer = state.get("requested_input", "")
+        needs_input = state.get("needs_input", False)
+        requested = state.get("requested_input", "")
+        status = "awaiting_input" if needs_input else "completed"
 
-            return {
-                "final_answer": answer,
-                "status": "awaiting_input",
-                "messages": [
-                AIMessage(content=answer)
-                ],
-            }
-        generation_prompt = f"""
-You are the final response generator of a Network Fault Support Assistant.
+        # Nothing retrieved and we are only waiting for input: don't guess.
+        if needs_input and not any(r["success"] for r in results):
+            return {"final_answer": requested, "status": status}
 
-Answer the user's question using the evidence collected by the tools.
+        evidence = "\n\n".join(
+            f"[{r['tool']}] "
+            + (summarize(r["tool"], r["data"], text_limit=600) if r["success"] else f"FAILED: {r['error']}")
+            for r in results
+        ) or "No evidence was retrieved."
 
-USER QUESTION:
-{question}
+        prompt = f"""Answer the user's network question using ONLY the evidence below.
 
-TOOL RESULTS:
-{_serialize(results)}
+QUESTION: {question}
 
-AVAILABLE SOURCES:
-{_serialize(sources)}
+EVIDENCE:
+{evidence}
 
-EXECUTION ERRORS:
-{_serialize(errors)}
+SOURCES:
+{_json(state.get("sources", []))}
 
-DECISION REASON:
-{state.get("decision_reason", "")}
+Rules:
+- Answer the actual question; stay on the problem described.
+- Separate what the evidence shows from possible causes. A possible cause is never a confirmed diagnosis.
+- Do not invent measurements, predictions or source details.
+- If evidence is missing or a tool failed, say so.
+- Include an ML prediction section only if an ML prediction was made.
 
-
-RESPONSE REQUIREMENTS:
-
-1. Answer the user's actual question directly.
-2. Focus on the exact network problem described.
-3. Explain relevant network faults and possible causes.
-4. Distinguish confirmed observations from possible explanations.
-5. Never present a possible cause as a confirmed diagnosis.
-6. Never invent measurements, predictions, or technical evidence.
-7. Use retrieved documentation and graph sources when available.
-8. Include source titles and URLs where available.
-9. If no evidence was retrieved, clearly communicate this limitation.
-
-EVIDENCE AND RELEVANCE RULES:
-
-- Focus on the exact problem described in the user's question.
-- Do not introduce unrelated networking topics.
-- Distinguish packet loss from latency, jitter, and bandwidth.
-- Mention related concepts only when they help explain the problem.
-- Separate retrieved evidence from possible explanations.
-- Do not claim that a possible cause is a confirmed diagnosis.
-- Give troubleshooting steps that directly address the user's issue.
-- Do not invent causes, measurements, tests, or source details.
-
-OUTPUT FORMAT:
-
-- Summary
-- Findings supported by retrieved evidence
-- Possible causes
-- Recommended troubleshooting steps
-- Sources
-
-Include an ML Prediction section only if an ML prediction was actually requested or executed.
-
-Do not include a Request for Input section unless additional information is genuinely necessary to answer the user's request.
-
-Do not ask for telemetry during general troubleshooting.
-
-Write a clear and technically accurate response.
+Format: Summary, Findings from evidence, Possible causes, Recommended troubleshooting steps, Sources (titles/URLs if available).
 """
-
         try:
             response = generation_llm.invoke([
-                SystemMessage(
-                    content=(
-                        "You are a careful network support engineer. "
-                        "Never fabricate evidence or claim uncertain "
-                        "causes are confirmed."
-                    )
-                ),
-                HumanMessage(content=generation_prompt),
+                SystemMessage(content="You are a careful network support engineer. Never fabricate evidence."),
+                HumanMessage(content=prompt),
             ])
-
-            answer = (
-                response.content
-                if isinstance(response.content, str)
-                else _serialize(response.content)
-            )
-
-            return {
-                "final_answer": answer,
-                "status": "completed",
-                "messages": [
-                    AIMessage(content=answer)
-                ],
-            }
-
+            answer = response.content if isinstance(response.content, str) else _json(response.content)
         except Exception as exc:
-            fallback = (
-                "The agent collected evidence, but the final response "
-                "generator encountered an error.\n\n"
-                f"Question: {question}\n\n"
-                f"Evidence:\n{_serialize(results)}\n\n"
-                f"Sources:\n{_serialize(sources)}\n\n"
-                f"Generation error: {type(exc).__name__}: {exc}"
-            )
+            error = f"{type(exc).__name__}: {exc}"
+            answer = f"The answer could not be generated ({error}).\n\nCollected evidence:\n{evidence}"
+            status = "failed"
+            extra = {"errors": [{"stage": "generation", "error": error}]}
+        else:
+            extra = {}
 
-            return {
-                "final_answer": fallback,
-                "status": "failed",
-                "errors": [{
-                    "stage": "generation",
-                    "error": f"{type(exc).__name__}: {exc}",
-                }],
-            }
+        if needs_input and requested:
+            answer = f"{answer}\n\n{requested}"
+        return {"final_answer": answer, "status": status, **extra}
 
-    # -----------------------------------------------------
-    # CONDITIONAL ROUTING
-    # -----------------------------------------------------
+    # ---- Routing & graph ------------------------------------------------------
 
-    def route_after_decision(
-        state: NetworkFaultAgentState,
-    ) -> Literal["tool_node", "generation_node"]:
-        """Choose tool execution or final response generation."""
-
+    def route_after_decision(state: NetworkFaultAgentState) -> Literal["tool_node", "generation_node"]:
         if state.get("selected_tool") == "finish":
             return "generation_node"
-
-        if (
-            state.get("iteration_count", 0)
-            >= state.get("max_iterations", MAX_ITERATIONS)
-        ):
+        if state.get("iteration_count", 0) >= state.get("max_iterations", MAX_ITERATIONS):
             return "generation_node"
-
         return "tool_node"
 
-    # -----------------------------------------------------
-    # BUILD LANGGRAPH
-    # -----------------------------------------------------
-
     graph = StateGraph(NetworkFaultAgentState)
-
     graph.add_node("decision_node", decision_node)
     graph.add_node("tool_node", tool_node)
     graph.add_node("observation_node", observation_node)
     graph.add_node("generation_node", generation_node)
 
     graph.add_edge(START, "decision_node")
-
     graph.add_conditional_edges(
         "decision_node",
         route_after_decision,
-        {
-            "tool_node": "tool_node",
-            "generation_node": "generation_node",
-        },
+        {"tool_node": "tool_node", "generation_node": "generation_node"},
     )
-
     graph.add_edge("tool_node", "observation_node")
     graph.add_edge("observation_node", "decision_node")
     graph.add_edge("generation_node", END)

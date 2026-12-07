@@ -1,87 +1,80 @@
-
-"""Shared state definitions for the Network Fault Support Assistant."""
+"""Shared state for the Network Fault Support Assistant agent."""
 
 from __future__ import annotations
+
 from operator import add
 from typing import Annotated, Any, Literal, TypedDict
-from langchain_core.messages import BaseMessage
 
+AgentStatus = Literal["running", "completed", "awaiting_input", "failed"]
 
-ToolName = Literal["chroma", "neo4j", "ml", "finish"]
-AgentStatus = Literal[
-    "running",
-    "completed",
-    "awaiting_input",
-    "failed",
-]
+MAX_ALLOWED_ITERATIONS = 5
 
-class ToolCall(TypedDict, total=False):
-    tool: str
-    arguments: dict[str, Any]
-    iteration: int
-    status: str
-    error: str | None
-
-class ToolResult(TypedDict, total=False):
-    tool: str
-    success: bool
-    data: Any
-    error: str | None
-    iteration: int
 
 class NetworkFaultAgentState(TypedDict, total=False):
+    # Input
     question: str
-    messages: Annotated[list[BaseMessage], add]
     user_features: dict[str, Any] | None
-    selected_tool: ToolName
+
+    # Decision LLM output (current step)
+    selected_tool: str
     tool_arguments: dict[str, Any]
     decision_reason: str
-    tool_calls: Annotated[list[ToolCall], add]
-    tool_results: Annotated[list[ToolResult], add]
+
+    # History (lists are appended to, never overwritten)
+    tool_calls: Annotated[list[dict[str, Any]], add]
+    tool_results: Annotated[list[dict[str, Any]], add]
+    observations: Annotated[list[str], add]  # short text the Decision LLM reads
     sources: Annotated[list[dict[str, Any]], add]
+    errors: Annotated[list[dict[str, Any]], add]
+
+    # Loop control
     iteration_count: int
     max_iterations: int
-    errors: Annotated[list[dict[str, Any]], add]
+
+    # Output
     final_answer: str
     status: AgentStatus
-
-    # Input-request handling
     needs_input: bool
     requested_input: str
+
+
+def validate_max_iterations(value: Any) -> int:
+    """Return value if it is an int in 1..5, otherwise raise ValueError."""
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not 1 <= value <= MAX_ALLOWED_ITERATIONS
+    ):
+        raise ValueError(
+            f"max_iterations must be an integer between 1 and {MAX_ALLOWED_ITERATIONS}."
+        )
+    return value
 
 
 def create_initial_state(
     question: str,
     user_features: dict[str, Any] | None = None,
-    max_iterations: int = 5,
+    max_iterations: int = MAX_ALLOWED_ITERATIONS,
 ) -> NetworkFaultAgentState:
-
+    """Build a validated starting state for one user request."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("Question must be a non-empty string.")
-
-    if (
-        not isinstance(max_iterations, int)
-        or isinstance(max_iterations, bool)
-        or not 1 <= max_iterations <= 5
-    ):
-        raise ValueError("max_iterations must be an integer between 1 and 5.")
-
     if user_features is not None and not isinstance(user_features, dict):
         raise ValueError("user_features must be a dictionary or None.")
 
     return {
         "question": question.strip(),
-        "messages": [],
         "user_features": user_features,
         "selected_tool": "finish",
         "tool_arguments": {},
         "decision_reason": "",
         "tool_calls": [],
         "tool_results": [],
+        "observations": [],
         "sources": [],
-        "iteration_count": 0,
-        "max_iterations": max_iterations,
         "errors": [],
+        "iteration_count": 0,
+        "max_iterations": validate_max_iterations(max_iterations),
         "final_answer": "",
         "status": "running",
         "needs_input": False,
